@@ -1,3 +1,4 @@
+
 import Foundation
 import IOKit
 import IOKit.hid
@@ -13,8 +14,16 @@ final class HIDMonitorManager {
         CFRunLoopGetMain()
     }
 
-    // Overgangstijd bij het zetten van brightness (0...20000 ms).
+    // Overgangstijd LG UltraFine (0...20000 ms).
     private let brightnessFadeMilliseconds: UInt16 = 200
+
+    // LG UltraFine
+    private let lgVendorID = 1086
+    private let lgProductID = 39536
+
+    // Apple Studio Display 21 inch
+    private let appleVendorID = 1452
+    private let appleStudioProductID = 37392
 
     private let runLoopMode: CFString =
         CFRunLoopMode.defaultMode!.rawValue
@@ -237,10 +246,24 @@ final class HIDMonitorManager {
         }
     }
 
+    // MARK: - Device identification
+
+    private func isLGUltraFine(
+        _ monitor: MonitorDevice
+    ) -> Bool {
+        monitor.vendorID == lgVendorID &&
+        monitor.productID == lgProductID
+    }
+
+    private func isAppleStudio(
+        _ monitor: MonitorDevice
+    ) -> Bool {
+        monitor.vendorID == appleVendorID &&
+        monitor.productID == appleStudioProductID
+    }
+
     // MARK: - HID value decoding
 
-    // De LG geeft brightness in honderdsten van een nit (10700 = 107),
-    // terwijl logicalMin/Max in hele nits staan (4...540).
     private func decodedValue(
         _ rawValue: Int,
         for element: IOHIDElement
@@ -383,7 +406,6 @@ final class HIDMonitorManager {
         reportID: Int,
         from device: IOHIDDevice
     ) {
-
         logReport(
             label: label,
             reportID: reportID,
@@ -397,7 +419,6 @@ final class HIDMonitorManager {
         reportID: Int,
         from device: IOHIDDevice
     ) {
-
         logReport(
             label: label,
             reportID: reportID,
@@ -576,15 +597,12 @@ final class HIDMonitorManager {
                 """)
 
                 if reportType == kIOHIDReportTypeInput {
-
                     logInputReport(
                         label: "INPUT REPORT",
                         reportID: reportID,
                         from: device
                     )
-
                 } else if reportType == kIOHIDReportTypeFeature {
-
                     logFeatureReport(
                         label: "FEATURE REPORT",
                         reportID: reportID,
@@ -792,37 +810,60 @@ final class HIDMonitorManager {
             control.usage == 0x10 &&
             control.reportType == kIOHIDReportTypeFeature
 
-        // Nits terugrekenen naar de ruwe waarde (295 -> 29500).
-        var hidValue = newValue
+        // Alleen de LG krijgt de speciale reportbehandeling.
+        let useLGReport =
+            isBrightness &&
+            isLGUltraFine(monitor)
 
-        if isBrightness {
+        // Apple Studio en overige monitoren gebruiken de normale
+        // IOHIDDeviceSetValue-route.
+        let hidValue: Int
 
-            let multiplier = pow(10.0, Double(unitExponent(for: element)))
+        if useLGReport {
+
+            let exponent = unitExponent(for: element)
+            let multiplier = pow(10.0, Double(exponent))
             let raw = (Double(newValue) / multiplier).rounded()
 
-            guard raw.isFinite, raw >= 0, raw <= Double(Int32.max) else {
+            guard raw.isFinite,
+                  raw >= 0,
+                  raw <= Double(Int32.max) else {
                 throw HIDError.invalidHIDValue
             }
 
             hidValue = Int(raw)
 
-            print("""
+        } else {
+            hidValue = newValue
+        }
 
-            ********************************
-            BRIGHTNESS WRITE
-            ********************************
-            Monitor: \(monitor.name)
-            Location ID: \(monitor.locationID)
-            Serial: \(monitor.serialNumber)
-            Value: \(newValue)
-            HID raw value: \(hidValue)
-            Logical range: \(control.logicalMin)-\(control.logicalMax)
-            ********************************
+        print("""
 
-            """)
+        ********************************
+        BRIGHTNESS WRITE
+        ********************************
+        Monitor: \(monitor.name)
+        Vendor: \(monitor.vendorID)
+        Product: \(monitor.productID)
+        Location ID: \(monitor.locationID)
+        Apple Studio: \(isAppleStudio(monitor))
+        LG UltraFine: \(isLGUltraFine(monitor))
+        Requested value: \(newValue)
+        HID value: \(hidValue)
+        Logical range: \(control.logicalMin)-\(control.logicalMax)
+        ********************************
 
+        """)
+
+        if useLGReport {
             logFeatureReport(
-                label: "FEATURE REPORT - BEFORE WRITE",
+                label: "LG FEATURE REPORT - BEFORE WRITE",
+                reportID: control.reportID,
+                from: device
+            )
+        } else if isBrightness {
+            logFeatureReport(
+                label: "STANDARD FEATURE REPORT - BEFORE WRITE",
                 reportID: control.reportID,
                 from: device
             )
@@ -830,10 +871,9 @@ final class HIDMonitorManager {
 
         let result: IOReturn
 
-        if isBrightness {
+        if useLGReport {
 
-            // Feature report van de LG: 4 bytes brightness en
-            // 2 bytes fade-tijd in milliseconden (little-endian).
+            // LG UltraFine: 4 bytes brightness + 2 bytes fade.
             let brightness = UInt32(clamping: hidValue)
             let fade = brightnessFadeMilliseconds
 
@@ -856,6 +896,7 @@ final class HIDMonitorManager {
 
         } else {
 
+            // Apple Studio: schrijf rechtstreeks naar het HID-element.
             let value = IOHIDValueCreateWithIntegerValue(
                 kCFAllocatorDefault,
                 element,
@@ -882,11 +923,13 @@ final class HIDMonitorManager {
                 from: device
             )
 
-            logInputReport(
-                label: "INPUT REPORT - AFTER WRITE",
-                reportID: control.reportID,
-                from: device
-            )
+            if useLGReport {
+                logInputReport(
+                    label: "INPUT REPORT - AFTER WRITE",
+                    reportID: control.reportID,
+                    from: device
+                )
+            }
 
             if let readValue = readRaw(
                 element: element,
@@ -896,8 +939,9 @@ final class HIDMonitorManager {
 
                 BRIGHTNESS READBACK
                 Requested value: \(newValue)
-                Written raw value: \(hidValue)
+                Written HID value: \(hidValue)
                 Read raw value: \(readValue)
+                Decoded read value: \(decodedValue(readValue, for: element))
                 """)
             }
         }
