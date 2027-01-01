@@ -16,6 +16,9 @@ final class MonitorViewModel: ObservableObject {
     @Published var isScanning = false
     @Published var log: [String] = []
 
+    // Controls waarvoor een write eerder is mislukt.
+    @Published private var failedWriteControlIDs: Set<String> = []
+
     private let hid = HIDMonitorManager()
     private var monitoringTask: Task<Void, Never>?
 
@@ -67,6 +70,20 @@ final class MonitorViewModel: ObservableObject {
         filteredControls.filter {
             $0.reportType == kIOHIDReportTypeOutput
         }
+    }
+
+    // MARK: - Write failure status
+
+    func hasWriteFailure(for control: MonitorControl) -> Bool {
+        failedWriteControlIDs.contains(control.id)
+    }
+
+    private func markWriteFailed(_ control: MonitorControl) {
+        failedWriteControlIDs.insert(control.id)
+    }
+
+    private func clearWriteFailure(_ control: MonitorControl) {
+        failedWriteControlIDs.remove(control.id)
     }
 
     // MARK: - Automatic USB monitoring
@@ -132,6 +149,7 @@ final class MonitorViewModel: ObservableObject {
                 )
             } else {
                 controls = []
+                failedWriteControlIDs.removeAll()
                 status = "No USB HID monitors found"
                 appendLog("USB monitor disconnected")
             }
@@ -175,6 +193,7 @@ final class MonitorViewModel: ObservableObject {
                     loadControls(for: selectedMonitor)
                 } else {
                     controls = []
+                    failedWriteControlIDs.removeAll()
                 }
 
                 status = found.isEmpty
@@ -203,6 +222,7 @@ final class MonitorViewModel: ObservableObject {
 
         guard let monitor = selectedMonitor else {
             controls = []
+            failedWriteControlIDs.removeAll()
             return
         }
 
@@ -250,6 +270,21 @@ final class MonitorViewModel: ObservableObject {
     func write(_ value: Int, to control: MonitorControl) {
         guard let monitor = selectedMonitor else { return }
 
+        guard control.canWrite else {
+            errorMessage = "This HID control is read-only."
+            return
+        }
+
+        guard control.hasValidRange else {
+            errorMessage = "This control has no valid writable range."
+            return
+        }
+
+        guard control.isValueInRange(value) else {
+            errorMessage = "Value must be between \(control.logicalMin) and \(control.logicalMax)."
+            return
+        }
+
         do {
             try hid.write(
                 value,
@@ -257,11 +292,13 @@ final class MonitorViewModel: ObservableObject {
                 on: monitor
             )
 
+            // Een succesvolle write wist een eerdere foutmelding.
+            clearWriteFailure(control)
+
             appendLog(
                 "SET \(control.typeName) usage 0x\(String(control.usage, radix: 16)) = \(value) succeeded"
             )
 
-            // Reload controls so the UI gets fresh HID element references.
             for index in controls.indices
             where controls[index].usage == control.usage
                 && controls[index].reportID == control.reportID {
@@ -269,14 +306,14 @@ final class MonitorViewModel: ObservableObject {
             }
 
         } catch {
+            // Alleen deze control krijgt een zichtbare foutstatus.
+            markWriteFailed(control)
+
             errorMessage = error.localizedDescription
 
             appendLog(
                 "ERROR: SET failed — \(error.localizedDescription)"
             )
-
-            // Refresh the device list after a failed write.
-            refresh()
         }
     }
 

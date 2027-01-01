@@ -100,7 +100,6 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Scan USB devices")
-
             }
             .padding(.horizontal, 12)
 
@@ -325,6 +324,7 @@ struct ContentView: View {
                         ControlRow(
                             control: control,
                             vendorID: model.selectedMonitor?.vendorID ?? 0,
+                            writeFailed: model.hasWriteFailure(for: control),
                             onRead: {
                                 model.read(control)
                             },
@@ -536,6 +536,7 @@ private struct ControlRow: View {
 
     let control: MonitorControl
     let vendorID: Int
+    let writeFailed: Bool
     let onRead: () -> Void
     let onWrite: (Int) -> Void
 
@@ -545,31 +546,52 @@ private struct ControlRow: View {
     @FocusState private var valueFieldFocused: Bool
 
     private var controlName: String {
-
         MonitorControlNames.name(
             for: control.usage,
             vendor: vendorID
         )
     }
 
-    private var isBrightness: Bool {
-
-        control.usage == 0x10 &&
-        control.canWrite &&
-        control.logicalMax > control.logicalMin
+    private var parsedValue: Int? {
+        Int(editValue)
     }
 
-    private var hasSlider: Bool {
+    private var valueIsValid: Bool {
+        guard let value = parsedValue else {
+            return false
+        }
 
-        isBrightness
-//        control.logicalMax - control.logicalMin <= 1000
+        return control.isValueInRange(value)
+    }
+
+    private var validationMessage: String? {
+        guard !editValue.isEmpty else {
+            return nil
+        }
+
+        guard let value = parsedValue else {
+            return "Enter a whole number."
+        }
+
+        if value < control.logicalMin {
+            return "Minimum value is \(control.logicalMin)."
+        }
+
+        if value > control.logicalMax {
+            return "Maximum value is \(control.logicalMax)."
+        }
+
+        return nil
+    }
+
+    private var isBrightness: Bool {
+        control.usage == 0x10 &&
+        control.canEdit
     }
 
     var body: some View {
-
         Group {
-
-            if hasSlider {
+            if isBrightness {
                 brightnessControl
             } else {
                 standardControl
@@ -588,19 +610,15 @@ private struct ControlRow: View {
         }
     }
 
-    // MARK: - Brightness Slider
+    // MARK: - Brightness
 
+    
     private var brightnessControl: some View {
-
         VStack(alignment: .leading, spacing: 12) {
 
             HStack {
-
-                Label(
-                    controlName,
-                    systemImage: "sun.max.fill"
-                )
-                .font(.body.weight(.medium))
+                Label(controlName, systemImage: "sun.max.fill")
+                    .font(.body.weight(.medium))
 
                 Spacer()
 
@@ -613,112 +631,133 @@ private struct ControlRow: View {
 
             Slider(
                 value: $sliderValue,
-                in: Double(control.logicalMin)...Double(control.logicalMax)
-                //step: 1
+                in: Double(control.logicalMin)...Double(control.logicalMax),
+                onEditingChanged: { isEditing in
+                    if !isEditing {
+                        onWrite(Int(sliderValue.rounded()))
+                    }
+                }
             )
 
             HStack {
-
                 Text("\(control.logicalMin)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
 
                 Spacer()
 
-                Button("Read") {
-                    onRead()
-                }
-                .controlSize(.small)
-                .disabled(!control.canRead)
-
-                Button {
-                    valueFieldFocused = false
-                    onWrite(Int(sliderValue.rounded()))
-                } label: {
-                    Label("Apply", systemImage: "checkmark")
-                }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
+                Button("Read", action: onRead)
+                    .controlSize(.small)
+                    .disabled(!control.canRead)
 
                 Text("\(control.logicalMax)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
             }
 
-            Text(
-                "Usage 0x\(String(control.usage, radix: 16, uppercase: true)) · Report 0x\(String(control.reportID, radix: 16, uppercase: true)) · \(control.typeName)"
-            )
-            .font(.caption2.monospaced())
-            .foregroundStyle(.tertiary)
+            if writeFailed {
+                writeFailureLabel
+            }
+
+            technicalDetails
         }
     }
 
-    // MARK: - Standard Controls
+
+    // MARK: - Standard controls
 
     private var standardControl: some View {
+        VStack(alignment: .leading, spacing: 7) {
 
-        HStack(spacing: 14) {
+            HStack(spacing: 14) {
 
-            VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(controlName)
+                        .font(.body.weight(.medium))
 
-                Text(controlName)
-                    .font(.body.weight(.medium))
+                    Text(
+                        "Usage 0x\(String(control.usage, radix: 16, uppercase: true)) · Report 0x\(String(control.reportID, radix: 16, uppercase: true)) · \(control.logicalMin)…\(control.logicalMax)"
+                    )
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                }
 
-                Text(
-                    "Usage 0x\(String(control.usage, radix: 16, uppercase: true)) · Report 0x\(String(control.reportID, radix: 16, uppercase: true)) · \(control.logicalMin)…\(control.logicalMax)"
-                )
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            if control.canWrite &&
-                control.logicalMax > control.logicalMin &&
-                control.logicalMax - control.logicalMin <= 1000 {
+                Spacer()
 
                 Text(control.value.map(String.init) ?? "—")
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minWidth: 38, alignment: .trailing)
-
-                Button("Read", action: onRead)
-                    .controlSize(.small)
-                    .disabled(!control.canRead)
-
-                TextField("Value", text: $editValue)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 75)
-                    .focused($valueFieldFocused)
-                    .onSubmit {
-                        applyTextValue()
-                    }
-
-                Button("Set") {
-                    applyTextValue()
-                }
-                .controlSize(.small)
-                .disabled(Int(editValue) == nil)
-
-            } else {
-
-                Text(control.value.map(String.init) ?? "Unavailable")
                     .font(.system(.body, design: .monospaced))
                     .foregroundStyle(.secondary)
 
                 if control.canRead {
-
                     Button("Read", action: onRead)
                         .controlSize(.small)
                 }
+
+                if control.canEdit {
+
+                    TextField("Value", text: $editValue)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 85)
+                        .focused($valueFieldFocused)
+                        .onSubmit {
+                            applyTextValue()
+                        }
+
+                    Button("Set") {
+                        applyTextValue()
+                    }
+                    .controlSize(.small)
+                    .disabled(!valueIsValid)
+                }
+            }
+
+            if writeFailed {
+                writeFailureLabel
+            } else if !control.canWrite {
+                Label(
+                    "Read only — this report type does not support writing.",
+                    systemImage: "lock"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            if let validationMessage {
+                Label(
+                    validationMessage,
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.red)
             }
         }
+    }
+
+    // MARK: - Status
+
+    private var writeFailureLabel: some View {
+        Label(
+            "Write failed — monitor may not support this control.",
+            systemImage: "exclamationmark.triangle.fill"
+        )
+        .font(.caption)
+        .foregroundStyle(.orange)
+    }
+
+    private var technicalDetails: some View {
+        Text(
+            "Usage 0x\(String(control.usage, radix: 16, uppercase: true)) · Report 0x\(String(control.reportID, radix: 16, uppercase: true)) · \(control.typeName)"
+        )
+        .font(.caption2.monospaced())
+        .foregroundStyle(.tertiary)
     }
 
     // MARK: - Actions
 
     private func applyTextValue() {
-
-        guard let value = Int(editValue) else {
+        guard let value = parsedValue,
+              control.isValueInRange(value),
+              control.canEdit else {
             return
         }
 
@@ -727,14 +766,10 @@ private struct ControlRow: View {
     }
 
     private func syncValues() {
-
         if let value = control.value {
-
             editValue = String(value)
             sliderValue = Double(value)
-
         } else {
-
             editValue = ""
             sliderValue = Double(control.logicalMin)
         }

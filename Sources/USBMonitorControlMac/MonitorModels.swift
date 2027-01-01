@@ -41,9 +41,45 @@ struct MonitorControl: Identifiable {
         }
     }
 
-    var canRead: Bool { reportType == kIOHIDReportTypeInput || reportType == kIOHIDReportTypeFeature }
-    var canWrite: Bool { reportType == kIOHIDReportTypeOutput || reportType == kIOHIDReportTypeFeature }
+    var canRead: Bool {
+        reportType == kIOHIDReportTypeInput ||
+        reportType == kIOHIDReportTypeFeature
+    }
+
+    // Dit betekent dat het reporttype schrijven toestaat.
+    // Het betekent niet dat de monitor de write accepteert.
+    var canWrite: Bool {
+        reportType == kIOHIDReportTypeOutput ||
+        reportType == kIOHIDReportTypeFeature
+    }
+
+    var hasValidRange: Bool {
+        logicalMax > logicalMin
+    }
+
+    var canEdit: Bool {
+        canWrite && hasValidRange
+    }
+
+    var writeStatus: String {
+        if !canWrite {
+            return "Read only"
+        }
+
+        if !hasValidRange {
+            return "No writable range"
+        }
+
+        return "Write candidate"
+    }
+
+    var isValueInRange: (Int) -> Bool {
+        { value in
+            value >= logicalMin && value <= logicalMax
+        }
+    }
 }
+
 
 enum MonitorControlNames {
     static let generic: [Int: String] = [
