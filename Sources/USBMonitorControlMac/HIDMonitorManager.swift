@@ -835,46 +835,11 @@ final class HIDMonitorManager {
             )
         }
 
-        // The value exposed to the UI is decoded using the HID unit
-        // exponent. Convert it back to the raw HID integer before writing.
-        // For the LG brightness element with exponent -2:
-        // UI value 215 -> HID value 21,500.
-//        let isBrightness =
-//            control.usage == 0x10 &&
-//            control.reportType == kIOHIDReportTypeFeature
-
-        let hidValue: Int
-
-        if isBrightness {
-            let exponent = unitExponent(for: element)
-            let multiplier = pow(10.0, Double(exponent))
-            let encoded = Double(newValue) / multiplier
-
-            guard encoded.isFinite,
-                  encoded >= Double(Int.min),
-                  encoded <= Double(Int.max) else {
-                throw HIDError.invalidHIDValue
-            }
-
-            hidValue = Int(encoded.rounded())
-        } else {
-            hidValue = newValue
-        }
-
-        if isBrightness {
-            print("""
-            BRIGHTNESS ENCODE
-            UI value: \(newValue)
-            HID value sent: \(hidValue)
-            Unit exponent: \(unitExponent(for: element))
-            """)
-        }
-
         let value = IOHIDValueCreateWithIntegerValue(
             kCFAllocatorDefault,
             element,
             0,
-            CFIndex(hidValue)
+            CFIndex(newValue)
         )
 
         let result = IOHIDDeviceSetValue(
@@ -992,7 +957,6 @@ enum HIDError: LocalizedError {
     case writeFailed(IOReturn)
     case deviceUnavailable
     case elementUnavailable
-    case invalidHIDValue
 
     var errorDescription: String? {
 
@@ -1018,9 +982,6 @@ enum HIDError: LocalizedError {
 
         case .elementUnavailable:
             return "The HID control is no longer available. Refresh the monitor controls."
-
-        case .invalidHIDValue:
-            return "The requested HID value could not be encoded safely."
         }
     }
 }
