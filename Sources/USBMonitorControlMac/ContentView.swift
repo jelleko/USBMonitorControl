@@ -561,8 +561,8 @@ private struct ControlRow: View {
 
     private var hasSlider: Bool {
 
-        isBrightness &&
-        control.logicalMax - control.logicalMin <= 1000
+        isBrightness
+//        control.logicalMax - control.logicalMin <= 1000
     }
 
     var body: some View {
@@ -613,8 +613,8 @@ private struct ControlRow: View {
 
             Slider(
                 value: $sliderValue,
-                in: Double(control.logicalMin)...Double(control.logicalMax),
-                step: 1
+                in: Double(control.logicalMin)...Double(control.logicalMax)
+                //step: 1
             )
 
             HStack {

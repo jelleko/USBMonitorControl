@@ -236,49 +236,30 @@ final class HIDMonitorManager {
 
     // MARK: - HID value decoding
 
+    // De LG geeft brightness in honderdsten van een nit (10700 = 107),
+    // terwijl logicalMin/Max in hele nits staan (4...540).
     private func decodedValue(
         _ rawValue: Int,
         for element: IOHIDElement
     ) -> Int {
 
-        let page = Int(IOHIDElementGetUsagePage(element))
-        let usage = Int(IOHIDElementGetUsage(element))
-
-        // Alleen de brightness-control op usage page 0x82
-        // heeft in de onderzochte LG-descriptor een exponent.
-        guard page == 0x82, usage == 0x10 else {
+        guard Int(IOHIDElementGetUsagePage(element)) == 0x82,
+              Int(IOHIDElementGetUsage(element)) == 0x10 else {
             return rawValue
         }
 
-        var exponent = Int(
-            IOHIDElementGetUnitExponent(element)
-        )
+        let exponent = unitExponent(for: element)
 
-        // Normaliseer een eventueel unsigned 4-bit exponent.
-        if exponent >= 8 && exponent <= 15 {
-            exponent -= 16
-        }
-
-        // Ongeldige of onverwachte exponent: geen conversie.
         guard (-6...6).contains(exponent) else {
             return rawValue
         }
 
-        guard exponent != 0 else {
-            return rawValue
-        }
-
-        let multiplier = pow(10.0, Double(exponent))
-        let decoded = Double(rawValue) * multiplier
-
-        guard decoded.isFinite,
-              decoded >= Double(Int.min),
-              decoded <= Double(Int.max) else {
-            return rawValue
-        }
-
-        return Int(decoded.rounded())
+        return Int(
+            (Double(rawValue) * pow(10.0, Double(exponent))).rounded()
+        )
     }
+
+    // MARK: - HID unit exponent
 
     private func unitExponent(
         for element: IOHIDElement
@@ -536,8 +517,6 @@ final class HIDMonitorManager {
             let physicalMax = Int(IOHIDElementGetPhysicalMax(element))
             let elementType = IOHIDElementGetType(element)
 
-            // read() geeft nu de naar de juiste eenheid
-            // omgerekende waarde terug voor brightness.
             let value = read(
                 element: element,
                 from: device
@@ -588,8 +567,7 @@ final class HIDMonitorManager {
                 Field index: \(control.fieldIndex)
                 Cookie: \(cookie)
                 Unit exponent: \(unitExponent(for: element))
-                Raw value: \(String(describing: readRaw(element: element, from: device)))
-                Decoded value: \(String(describing: control.value))
+                Value: \(String(describing: control.value))
                 ========================================
 
                 """)
@@ -811,7 +789,19 @@ final class HIDMonitorManager {
             control.usage == 0x10 &&
             control.reportType == kIOHIDReportTypeFeature
 
+        // Nits terugrekenen naar de ruwe waarde (295 -> 29500).
+        var hidValue = newValue
+
         if isBrightness {
+
+            let multiplier = pow(10.0, Double(unitExponent(for: element)))
+            let raw = (Double(newValue) / multiplier).rounded()
+
+            guard raw.isFinite, raw >= 0, raw <= Double(Int32.max) else {
+                throw HIDError.invalidHIDValue
+            }
+
+            hidValue = Int(raw)
 
             print("""
 
@@ -821,9 +811,9 @@ final class HIDMonitorManager {
             Monitor: \(monitor.name)
             Location ID: \(monitor.locationID)
             Serial: \(monitor.serialNumber)
-            Requested brightness: \(newValue)
+            Value: \(newValue)
+            HID raw value: \(hidValue)
             Logical range: \(control.logicalMin)-\(control.logicalMax)
-            Unit exponent: \(unitExponent(for: element))
             ********************************
 
             """)
@@ -839,7 +829,7 @@ final class HIDMonitorManager {
             kCFAllocatorDefault,
             element,
             0,
-            CFIndex(newValue)
+            CFIndex(hidValue)
         )
 
         let result = IOHIDDeviceSetValue(
@@ -866,19 +856,16 @@ final class HIDMonitorManager {
                 from: device
             )
 
-            if let rawValue = readRaw(
+            if let readValue = readRaw(
                 element: element,
                 from: device
             ) {
-                let currentValue = decodedValue(
-                    rawValue,
-                    for: element
-                )
-
                 print("""
+
                 BRIGHTNESS READBACK
-                Raw value: \(rawValue)
-                Decoded value: \(currentValue)
+                Requested value: \(newValue)
+                Written raw value: \(hidValue)
+                Read raw value: \(readValue)
                 """)
             }
         }
@@ -957,6 +944,7 @@ enum HIDError: LocalizedError {
     case writeFailed(IOReturn)
     case deviceUnavailable
     case elementUnavailable
+    case invalidHIDValue
 
     var errorDescription: String? {
 
@@ -982,6 +970,9 @@ enum HIDError: LocalizedError {
 
         case .elementUnavailable:
             return "The HID control is no longer available. Refresh the monitor controls."
+
+        case .invalidHIDValue:
+            return "The converted HID brightness value is invalid."
         }
     }
 }
