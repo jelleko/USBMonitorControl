@@ -13,6 +13,9 @@ final class HIDMonitorManager {
         CFRunLoopGetMain()
     }
 
+    // Overgangstijd bij het zetten van brightness (0...20000 ms).
+    private let brightnessFadeMilliseconds: UInt16 = 200
+
     private let runLoopMode: CFString =
         CFRunLoopMode.defaultMode!.rawValue
 
@@ -825,18 +828,47 @@ final class HIDMonitorManager {
             )
         }
 
-        let value = IOHIDValueCreateWithIntegerValue(
-            kCFAllocatorDefault,
-            element,
-            0,
-            CFIndex(hidValue)
-        )
+        let result: IOReturn
 
-        let result = IOHIDDeviceSetValue(
-            device,
-            element,
-            value
-        )
+        if isBrightness {
+
+            // Feature report van de LG: 4 bytes brightness en
+            // 2 bytes fade-tijd in milliseconden (little-endian).
+            let brightness = UInt32(clamping: hidValue)
+            let fade = brightnessFadeMilliseconds
+
+            let report: [UInt8] = [
+                UInt8(truncatingIfNeeded: brightness),
+                UInt8(truncatingIfNeeded: brightness >> 8),
+                UInt8(truncatingIfNeeded: brightness >> 16),
+                UInt8(truncatingIfNeeded: brightness >> 24),
+                UInt8(truncatingIfNeeded: fade),
+                UInt8(truncatingIfNeeded: fade >> 8)
+            ]
+
+            result = IOHIDDeviceSetReport(
+                device,
+                kIOHIDReportTypeFeature,
+                CFIndex(control.reportID),
+                report,
+                CFIndex(report.count)
+            )
+
+        } else {
+
+            let value = IOHIDValueCreateWithIntegerValue(
+                kCFAllocatorDefault,
+                element,
+                0,
+                CFIndex(hidValue)
+            )
+
+            result = IOHIDDeviceSetValue(
+                device,
+                element,
+                value
+            )
+        }
 
         guard result == kIOReturnSuccess else {
             throw HIDError.writeFailed(result)
