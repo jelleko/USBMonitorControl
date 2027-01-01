@@ -1,4 +1,3 @@
-
 import Foundation
 import IOKit
 import IOKit.hid
@@ -8,10 +7,14 @@ final class HIDMonitorManager {
 
     private var manager: IOHIDManager?
     private var retainedDevices: [String: IOHIDDevice] = [:]
+    private var descriptorLoggedDevices: Set<String> = []
 
     private var mainRunLoop: CFRunLoop? {
         CFRunLoopGetMain()
     }
+
+    // Overgangstijd bij het zetten van brightness (0...20000 ms).
+    private let brightnessFadeMilliseconds: UInt16 = 200
 
     private let runLoopMode: CFString =
         CFRunLoopMode.defaultMode!.rawValue
@@ -87,6 +90,7 @@ final class HIDMonitorManager {
 
         manager = nil
         retainedDevices.removeAll()
+        descriptorLoggedDevices.removeAll()
 
         try createManager()
     }
@@ -233,6 +237,235 @@ final class HIDMonitorManager {
         }
     }
 
+    // MARK: - HID value decoding
+
+    // De LG geeft brightness in honderdsten van een nit (10700 = 107),
+    // terwijl logicalMin/Max in hele nits staan (4...540).
+    private func decodedValue(
+        _ rawValue: Int,
+        for element: IOHIDElement
+    ) -> Int {
+
+        guard Int(IOHIDElementGetUsagePage(element)) == 0x82,
+              Int(IOHIDElementGetUsage(element)) == 0x10 else {
+            return rawValue
+        }
+
+        let exponent = unitExponent(for: element)
+
+        guard (-6...6).contains(exponent) else {
+            return rawValue
+        }
+
+        return Int(
+            (Double(rawValue) * pow(10.0, Double(exponent))).rounded()
+        )
+    }
+
+    // MARK: - HID unit exponent
+
+    private func unitExponent(
+        for element: IOHIDElement
+    ) -> Int {
+
+        var exponent = Int(
+            IOHIDElementGetUnitExponent(element)
+        )
+
+        if exponent >= 8 && exponent <= 15 {
+            exponent -= 16
+        }
+
+        return exponent
+    }
+
+    // MARK: - Direct HID report reading
+
+    private func readReport(
+        type: IOHIDReportType,
+        reportID: Int,
+        from device: IOHIDDevice
+    ) -> (status: IOReturn, bytes: [UInt8]) {
+
+        var buffer = [UInt8](repeating: 0, count: 64)
+        var length = CFIndex(buffer.count)
+
+        let result = buffer.withUnsafeMutableBufferPointer { pointer in
+
+            guard let baseAddress = pointer.baseAddress else {
+                return IOReturn(kIOReturnBadArgument)
+            }
+
+            return IOHIDDeviceGetReport(
+                device,
+                type,
+                CFIndex(reportID),
+                baseAddress,
+                &length
+            )
+        }
+
+        guard result == kIOReturnSuccess else {
+            return (result, [])
+        }
+
+        let safeLength = max(
+            0,
+            min(Int(length), buffer.count)
+        )
+
+        return (
+            result,
+            Array(buffer.prefix(safeLength))
+        )
+    }
+
+    private func readInputReport(
+        reportID: Int,
+        from device: IOHIDDevice
+    ) -> (status: IOReturn, bytes: [UInt8]) {
+
+        readReport(
+            type: kIOHIDReportTypeInput,
+            reportID: reportID,
+            from: device
+        )
+    }
+
+    private func readFeatureReport(
+        reportID: Int,
+        from device: IOHIDDevice
+    ) -> (status: IOReturn, bytes: [UInt8]) {
+
+        readReport(
+            type: kIOHIDReportTypeFeature,
+            reportID: reportID,
+            from: device
+        )
+    }
+
+    // MARK: - Report logging
+
+    private func logReport(
+        label: String,
+        reportID: Int,
+        type: IOHIDReportType,
+        from device: IOHIDDevice
+    ) {
+
+        let report = readReport(
+            type: type,
+            reportID: reportID,
+            from: device
+        )
+
+        let hex = report.bytes.map {
+            String(format: "%02X", $0)
+        }.joined(separator: " ")
+
+        print("""
+
+        ========================================
+        \(label)
+        ========================================
+        Report ID: \(reportID)
+        Report type: \(type)
+        Status: \(report.status)
+        Bytes: \(report.bytes)
+        Hex: \(hex)
+        ========================================
+
+        """)
+    }
+
+    private func logFeatureReport(
+        label: String,
+        reportID: Int,
+        from device: IOHIDDevice
+    ) {
+
+        logReport(
+            label: label,
+            reportID: reportID,
+            type: kIOHIDReportTypeFeature,
+            from: device
+        )
+    }
+
+    private func logInputReport(
+        label: String,
+        reportID: Int,
+        from device: IOHIDDevice
+    ) {
+
+        logReport(
+            label: label,
+            reportID: reportID,
+            type: kIOHIDReportTypeInput,
+            from: device
+        )
+    }
+
+    // MARK: - HID Report Descriptor
+
+    private func logReportDescriptor(
+        from device: IOHIDDevice,
+        deviceID: String
+    ) {
+
+        guard !descriptorLoggedDevices.contains(deviceID) else {
+            return
+        }
+
+        descriptorLoggedDevices.insert(deviceID)
+
+        guard let descriptor = IOHIDDeviceGetProperty(
+            device,
+            kIOHIDReportDescriptorKey as CFString
+        ) as? Data else {
+            print("HID REPORT DESCRIPTOR: Not available")
+            return
+        }
+
+        let bytes = [UInt8](descriptor)
+
+        print("""
+
+        ========================================
+        HID REPORT DESCRIPTOR
+        ========================================
+        Descriptor length: \(bytes.count) bytes
+        ========================================
+
+        """)
+
+        for offset in stride(
+            from: 0,
+            to: bytes.count,
+            by: 16
+        ) {
+
+            let end = min(offset + 16, bytes.count)
+            let chunk = Array(bytes[offset..<end])
+
+            let hex = chunk.map {
+                String(format: "%02X", $0)
+            }.joined(separator: " ")
+
+            print(
+                String(format: "%04X", offset) + ": " + hex
+            )
+        }
+
+        print("""
+
+        ========================================
+        END HID REPORT DESCRIPTOR
+        ========================================
+
+        """)
+    }
+
     // MARK: - Enumerate controls
 
     func controls(for monitor: MonitorDevice) -> [MonitorControl] {
@@ -250,6 +483,8 @@ final class HIDMonitorManager {
 
         var result: [MonitorControl] = []
         var fieldCounters: [String: Int] = [:]
+
+        let deviceID = key(for: monitor)
 
         for case let element as IOHIDElement in array {
 
@@ -273,14 +508,25 @@ final class HIDMonitorManager {
                 continue
             }
 
-            let key = "\(reportType)-\(reportID)"
-            let index = fieldCounters[key, default: 0]
-            fieldCounters[key] = index + 1
+            let counterKey = "\(reportType)-\(reportID)"
+            let index = fieldCounters[counterKey, default: 0]
+            fieldCounters[counterKey] = index + 1
 
             let cookie = Int(IOHIDElementGetCookie(element))
 
+            let reportSize = Int(IOHIDElementGetReportSize(element))
+            let reportCount = Int(IOHIDElementGetReportCount(element))
+            let physicalMin = Int(IOHIDElementGetPhysicalMin(element))
+            let physicalMax = Int(IOHIDElementGetPhysicalMax(element))
+            let elementType = IOHIDElementGetType(element)
+
+            let value = read(
+                element: element,
+                from: device
+            )
+
             let control = MonitorControl(
-                id: "\(key)-\(cookie)",
+                id: "\(counterKey)-\(cookie)",
                 element: element,
                 usage: usage,
                 reportID: reportID,
@@ -289,8 +535,63 @@ final class HIDMonitorManager {
                 logicalMax: Int(IOHIDElementGetLogicalMax(element)),
                 fieldIndex: index,
                 usageIndex: 0,
-                value: read(element: element, from: device)
+                value: value
             )
+
+            if usage == 0x10 {
+
+                logReportDescriptor(
+                    from: device,
+                    deviceID: deviceID
+                )
+
+                print("""
+
+                ========================================
+                BRIGHTNESS HID DIAGNOSTICS
+                ========================================
+                Monitor: \(monitor.name)
+                Vendor: \(monitor.vendorID)
+                Product: \(monitor.productID)
+                Location ID: \(monitor.locationID)
+                Serial: \(monitor.serialNumber)
+                Device key: \(deviceID)
+                Usage Page: \(page)
+                Usage: \(usage)
+                Report ID: \(reportID)
+                Report type: \(reportType)
+                Element type: \(elementType)
+                Logical min: \(control.logicalMin)
+                Logical max: \(control.logicalMax)
+                Physical min: \(physicalMin)
+                Physical max: \(physicalMax)
+                Report size: \(reportSize) bits
+                Report count: \(reportCount)
+                Field index: \(control.fieldIndex)
+                Cookie: \(cookie)
+                Unit exponent: \(unitExponent(for: element))
+                Value: \(String(describing: control.value))
+                ========================================
+
+                """)
+
+                if reportType == kIOHIDReportTypeInput {
+
+                    logInputReport(
+                        label: "INPUT REPORT",
+                        reportID: reportID,
+                        from: device
+                    )
+
+                } else if reportType == kIOHIDReportTypeFeature {
+
+                    logFeatureReport(
+                        label: "FEATURE REPORT",
+                        reportID: reportID,
+                        from: device
+                    )
+                }
+            }
 
             result.append(control)
         }
@@ -354,9 +655,9 @@ final class HIDMonitorManager {
         return nil
     }
 
-    // MARK: - Read HID value
+    // MARK: - Read raw HID value
 
-    func read(
+    private func readRaw(
         element: IOHIDElement,
         from device: IOHIDDevice
     ) -> Int? {
@@ -387,6 +688,26 @@ final class HIDMonitorManager {
         )
     }
 
+    // MARK: - Read HID value
+
+    func read(
+        element: IOHIDElement,
+        from device: IOHIDDevice
+    ) -> Int? {
+
+        guard let rawValue = readRaw(
+            element: element,
+            from: device
+        ) else {
+            return nil
+        }
+
+        return decodedValue(
+            rawValue,
+            for: element
+        )
+    }
+
     func read(
         control: MonitorControl,
         on monitor: MonitorDevice
@@ -400,7 +721,10 @@ final class HIDMonitorManager {
             return nil
         }
 
-        return read(element: element, from: device)
+        return read(
+            element: element,
+            from: device
+        )
     }
 
     // MARK: - Write HID value
@@ -464,21 +788,118 @@ final class HIDMonitorManager {
             throw HIDError.elementUnavailable
         }
 
-        let value = IOHIDValueCreateWithIntegerValue(
-            kCFAllocatorDefault,
-            element,
-            0,
-            CFIndex(newValue)
-        )
+        let isBrightness =
+            control.usage == 0x10 &&
+            control.reportType == kIOHIDReportTypeFeature
 
-        let result = IOHIDDeviceSetValue(
-            device,
-            element,
-            value
-        )
+        // Nits terugrekenen naar de ruwe waarde (295 -> 29500).
+        var hidValue = newValue
+
+        if isBrightness {
+
+            let multiplier = pow(10.0, Double(unitExponent(for: element)))
+            let raw = (Double(newValue) / multiplier).rounded()
+
+            guard raw.isFinite, raw >= 0, raw <= Double(Int32.max) else {
+                throw HIDError.invalidHIDValue
+            }
+
+            hidValue = Int(raw)
+
+            print("""
+
+            ********************************
+            BRIGHTNESS WRITE
+            ********************************
+            Monitor: \(monitor.name)
+            Location ID: \(monitor.locationID)
+            Serial: \(monitor.serialNumber)
+            Value: \(newValue)
+            HID raw value: \(hidValue)
+            Logical range: \(control.logicalMin)-\(control.logicalMax)
+            ********************************
+
+            """)
+
+            logFeatureReport(
+                label: "FEATURE REPORT - BEFORE WRITE",
+                reportID: control.reportID,
+                from: device
+            )
+        }
+
+        let result: IOReturn
+
+        if isBrightness {
+
+            // Feature report van de LG: 4 bytes brightness en
+            // 2 bytes fade-tijd in milliseconden (little-endian).
+            let brightness = UInt32(clamping: hidValue)
+            let fade = brightnessFadeMilliseconds
+
+            let report: [UInt8] = [
+                UInt8(truncatingIfNeeded: brightness),
+                UInt8(truncatingIfNeeded: brightness >> 8),
+                UInt8(truncatingIfNeeded: brightness >> 16),
+                UInt8(truncatingIfNeeded: brightness >> 24),
+                UInt8(truncatingIfNeeded: fade),
+                UInt8(truncatingIfNeeded: fade >> 8)
+            ]
+
+            result = IOHIDDeviceSetReport(
+                device,
+                kIOHIDReportTypeFeature,
+                CFIndex(control.reportID),
+                report,
+                CFIndex(report.count)
+            )
+
+        } else {
+
+            let value = IOHIDValueCreateWithIntegerValue(
+                kCFAllocatorDefault,
+                element,
+                0,
+                CFIndex(hidValue)
+            )
+
+            result = IOHIDDeviceSetValue(
+                device,
+                element,
+                value
+            )
+        }
 
         guard result == kIOReturnSuccess else {
             throw HIDError.writeFailed(result)
+        }
+
+        if isBrightness {
+
+            logFeatureReport(
+                label: "FEATURE REPORT - AFTER WRITE",
+                reportID: control.reportID,
+                from: device
+            )
+
+            logInputReport(
+                label: "INPUT REPORT - AFTER WRITE",
+                reportID: control.reportID,
+                from: device
+            )
+
+            if let readValue = readRaw(
+                element: element,
+                from: device
+            ) {
+                print("""
+
+                BRIGHTNESS READBACK
+                Requested value: \(newValue)
+                Written raw value: \(hidValue)
+                Read raw value: \(readValue)
+                """)
+            }
         }
     }
 
@@ -555,6 +976,7 @@ enum HIDError: LocalizedError {
     case writeFailed(IOReturn)
     case deviceUnavailable
     case elementUnavailable
+    case invalidHIDValue
 
     var errorDescription: String? {
 
@@ -580,6 +1002,9 @@ enum HIDError: LocalizedError {
 
         case .elementUnavailable:
             return "The HID control is no longer available. Refresh the monitor controls."
+
+        case .invalidHIDValue:
+            return "The converted HID brightness value is invalid."
         }
     }
 }

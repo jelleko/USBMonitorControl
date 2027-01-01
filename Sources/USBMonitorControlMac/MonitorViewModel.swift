@@ -262,7 +262,11 @@ final class MonitorViewModel: ObservableObject {
             )
 
             // Reload controls so the UI gets fresh HID element references.
-            loadControls(for: monitor)
+            for index in controls.indices
+            where controls[index].usage == control.usage
+                && controls[index].reportID == control.reportID {
+                controls[index].value = value
+            }
 
         } catch {
             errorMessage = error.localizedDescription
