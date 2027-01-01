@@ -1,9 +1,11 @@
+
 import Foundation
 import SwiftUI
 import IOKit.hid
 
 @MainActor
 final class MonitorViewModel: ObservableObject {
+
     @Published var monitors: [MonitorDevice] = []
     @Published var selectedMonitorID: String?
     @Published var controls: [MonitorControl] = []
@@ -15,88 +17,288 @@ final class MonitorViewModel: ObservableObject {
     @Published var log: [String] = []
 
     private let hid = HIDMonitorManager()
+    private var monitoringTask: Task<Void, Never>?
 
-    var selectedMonitor: MonitorDevice? { monitors.first { $0.id == selectedMonitorID } }
+    private let monitoringInterval: UInt64 = 2_000_000_000
+
+    // MARK: - Initialization
+
+    init() {
+        startMonitoring()
+    }
+
+    // MARK: - Computed properties
+
+    var selectedMonitor: MonitorDevice? {
+        monitors.first { $0.id == selectedMonitorID }
+    }
+
     var filteredControls: [MonitorControl] {
         guard !searchText.isEmpty else { return controls }
-        let vendor = selectedMonitor?.vendorID ?? 0
-        return controls.filter { MonitorControlNames.name(for: $0.usage, vendor: vendor).localizedCaseInsensitiveContains(searchText) || String(format: "0x%02X", $0.usage).localizedCaseInsensitiveContains(searchText) }
-    }
-    var featureControls: [MonitorControl] { filteredControls.filter { $0.reportType == kIOHIDReportTypeFeature } }
-    var inputControls: [MonitorControl] { filteredControls.filter { $0.reportType == kIOHIDReportTypeInput } }
-    var outputControls: [MonitorControl] { filteredControls.filter { $0.reportType == kIOHIDReportTypeOutput } }
 
-    func refresh() {
-        guard !isScanning else { return }
-        isScanning = true
-        status = "Scanning USB HID devices…"
-        Task {
-            defer { isScanning = false }
-            do {
-                let found = try hid.discoverMonitors()
-                monitors = found
-                if let selectedMonitorID, found.contains(where: { $0.id == selectedMonitorID }) {
-                    self.selectedMonitorID = selectedMonitorID
-                } else {
-                    self.selectedMonitorID = found.first?.id
+        let vendor = selectedMonitor?.vendorID ?? 0
+
+        return controls.filter {
+            MonitorControlNames.name(
+                for: $0.usage,
+                vendor: vendor
+            ).localizedCaseInsensitiveContains(searchText)
+            ||
+            String(
+                format: "0x%02X",
+                $0.usage
+            ).localizedCaseInsensitiveContains(searchText)
+        }
+    }
+
+    var featureControls: [MonitorControl] {
+        filteredControls.filter {
+            $0.reportType == kIOHIDReportTypeFeature
+        }
+    }
+
+    var inputControls: [MonitorControl] {
+        filteredControls.filter {
+            $0.reportType == kIOHIDReportTypeInput
+        }
+    }
+
+    var outputControls: [MonitorControl] {
+        filteredControls.filter {
+            $0.reportType == kIOHIDReportTypeOutput
+        }
+    }
+
+    // MARK: - Automatic USB monitoring
+
+    func startMonitoring() {
+        guard monitoringTask == nil else { return }
+
+        refresh()
+
+        monitoringTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(
+                        nanoseconds: self?.monitoringInterval
+                            ?? 2_000_000_000
+                    )
+                } catch {
+                    break
                 }
-                if let selectedMonitor { loadControls(for: selectedMonitor) }
-                else { controls = []; status = "No USB HID monitors found" }
-                status = found.isEmpty ? "No USB HID monitors found" : "Found \(found.count) USB HID monitor(s)"
-                appendLog("Discovery completed: \(found.count) monitor(s) found")
-            } catch {
-                errorMessage = error.localizedDescription
-                status = "Device scan failed"
-                appendLog("ERROR: \(error.localizedDescription)")
+
+                guard !Task.isCancelled else { break }
+
+                self?.checkForDeviceChanges()
             }
         }
     }
 
+    func stopMonitoring() {
+        monitoringTask?.cancel()
+        monitoringTask = nil
+    }
+
+    private func checkForDeviceChanges() {
+        guard !isScanning else { return }
+
+        do {
+            let found = try hid.discoverMonitors()
+
+            let oldIDs = Set(monitors.map(\.id))
+            let newIDs = Set(found.map(\.id))
+
+            guard oldIDs != newIDs else {
+                return
+            }
+
+            let previousSelection = selectedMonitorID
+
+            monitors = found
+
+            if let previousSelection,
+               found.contains(where: { $0.id == previousSelection }) {
+                selectedMonitorID = previousSelection
+            } else {
+                selectedMonitorID = found.first?.id
+            }
+
+            if let selectedMonitor {
+                loadControls(for: selectedMonitor)
+
+                status = "Connected: \(selectedMonitor.name)"
+                appendLog(
+                    "USB monitor detected: \(selectedMonitor.name)"
+                )
+            } else {
+                controls = []
+                status = "No USB HID monitors found"
+                appendLog("USB monitor disconnected")
+            }
+
+        } catch {
+            errorMessage = error.localizedDescription
+            status = "USB monitor detection failed"
+            appendLog(
+                "ERROR: USB detection — \(error.localizedDescription)"
+            )
+        }
+    }
+
+    // MARK: - Manual refresh
+
+    func refresh() {
+        guard !isScanning else { return }
+
+        isScanning = true
+        status = "Scanning USB HID devices…"
+
+        Task {
+            defer { isScanning = false }
+
+            do {
+                let found = try hid.discoverMonitors()
+
+                let previousSelection = selectedMonitorID
+                monitors = found
+
+                if let previousSelection,
+                   found.contains(where: {
+                       $0.id == previousSelection
+                   }) {
+                    selectedMonitorID = previousSelection
+                } else {
+                    selectedMonitorID = found.first?.id
+                }
+
+                if let selectedMonitor {
+                    loadControls(for: selectedMonitor)
+                } else {
+                    controls = []
+                }
+
+                status = found.isEmpty
+                    ? "No USB HID monitors found"
+                    : "Found \(found.count) USB HID monitor(s)"
+
+                appendLog(
+                    "Discovery completed: \(found.count) monitor(s) found"
+                )
+
+            } catch {
+                errorMessage = error.localizedDescription
+                status = "Device scan failed"
+
+                appendLog(
+                    "ERROR: \(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    // MARK: - Monitor selection
+
     func selectMonitor(_ id: String?) {
         selectedMonitorID = id
-        guard let monitor = selectedMonitor else { controls = []; return }
+
+        guard let monitor = selectedMonitor else {
+            controls = []
+            return
+        }
+
         loadControls(for: monitor)
     }
 
+    // MARK: - Read controls
+
     func refreshSelectedValues() {
         guard let monitor = selectedMonitor else { return }
+
         loadControls(for: monitor)
         appendLog("Refreshed controls for \(monitor.name)")
     }
 
-    func write(_ value: Int, to control: MonitorControl) {
-        guard let monitor = selectedMonitor else { return }
-        do {
-            try hid.write(value, to: control, on: monitor)
-            appendLog("SET \(control.typeName) usage 0x\(String(control.usage, radix: 16)) = \(value) succeeded")
-            loadControls(for: monitor)
-        } catch {
-            errorMessage = error.localizedDescription
-            appendLog("ERROR: SET failed — \(error.localizedDescription)")
-        }
-    }
-
     func read(_ control: MonitorControl) {
         guard let monitor = selectedMonitor else { return }
-        guard let index = controls.firstIndex(where: { $0.id == control.id }) else { return }
-        let value = hid.read(element: control.element, from: monitor.device)
+
+        guard let index = controls.firstIndex(
+            where: { $0.id == control.id }
+        ) else {
+            return
+        }
+
+        let value = hid.read(
+            control: control,
+            on: monitor
+        )
+
         controls[index].value = value
-        appendLog("GET \(control.typeName) usage 0x\(String(control.usage, radix: 16)) → \(value.map(String.init) ?? "unavailable")")
+
+        appendLog(
+            "GET \(control.typeName) usage 0x\(String(control.usage, radix: 16)) → \(value.map(String.init) ?? "unavailable")"
+        )
+
+        if value == nil {
+            appendLog(
+                "WARNING: Could not read the control. The monitor may have disconnected."
+            )
+        }
     }
 
-    private func loadControls(for monitor: MonitorDevice) {
-        controls = hid.controls(for: monitor).map { control in
-            var copy = control
-            copy.value = hid.read(element: control.element, from: monitor.device)
-            return copy
+    // MARK: - Write controls
+
+    func write(_ value: Int, to control: MonitorControl) {
+        guard let monitor = selectedMonitor else { return }
+
+        do {
+            try hid.write(
+                value,
+                to: control,
+                on: monitor
+            )
+
+            appendLog(
+                "SET \(control.typeName) usage 0x\(String(control.usage, radix: 16)) = \(value) succeeded"
+            )
+
+            // Reload controls so the UI gets fresh HID element references.
+            loadControls(for: monitor)
+
+        } catch {
+            errorMessage = error.localizedDescription
+
+            appendLog(
+                "ERROR: SET failed — \(error.localizedDescription)"
+            )
+
+            // Refresh the device list after a failed write.
+            refresh()
         }
-        appendLog("Loaded \(controls.count) HID elements from \(monitor.name)")
     }
+
+    // MARK: - Load controls
+
+    private func loadControls(for monitor: MonitorDevice) {
+        controls = hid.controls(for: monitor)
+
+        appendLog(
+            "Loaded \(controls.count) HID elements from \(monitor.name)"
+        )
+    }
+
+    // MARK: - Logging
 
     func appendLog(_ message: String) {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
-        log.insert("[\(formatter.string(from: Date()))] \(message)", at: 0)
-        if log.count > 300 { log.removeLast(log.count - 300) }
+
+        log.insert(
+            "[\(formatter.string(from: Date()))] \(message)",
+            at: 0
+        )
+
+        if log.count > 300 {
+            log.removeLast(log.count - 300)
+        }
     }
 }

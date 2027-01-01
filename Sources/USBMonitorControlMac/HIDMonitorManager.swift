@@ -9,51 +9,106 @@ final class HIDMonitorManager {
     private var manager: IOHIDManager?
     private var retainedDevices: [String: IOHIDDevice] = [:]
 
-    // MARK: - Monitor discovery
+    private var mainRunLoop: CFRunLoop? {
+        CFRunLoopGetMain()
+    }
 
-    func discoverMonitors() throws -> [MonitorDevice] {
+    private let runLoopMode: CFString =
+        CFRunLoopMode.defaultMode!.rawValue
 
-        if let oldManager = manager {
-            IOHIDManagerClose(
-                oldManager,
-                IOOptionBits(kIOHIDOptionsTypeNone)
-            )
-            manager = nil
+    // MARK: - Manager lifecycle
+
+    private func createManager() throws {
+        guard let runLoop = mainRunLoop else {
+            throw HIDError.runLoopUnavailable
         }
-
-        retainedDevices.removeAll()
 
         let hidManager = IOHIDManagerCreate(
             kCFAllocatorDefault,
             IOOptionBits(kIOHIDOptionsTypeNone)
         )
 
-        IOHIDManagerSetDeviceMatching(hidManager, nil)
+        let matching: [[String: Any]] = [
+            [kIOHIDDeviceUsagePageKey as String: 0x82],
+            [kIOHIDDeviceUsagePageKey as String: 0x80]
+        ]
 
-        let openResult = IOHIDManagerOpen(
+        IOHIDManagerSetDeviceMatchingMultiple(
+            hidManager,
+            matching as CFArray
+        )
+
+        IOHIDManagerScheduleWithRunLoop(
+            hidManager,
+            runLoop,
+            runLoopMode
+        )
+
+        let result = IOHIDManagerOpen(
             hidManager,
             IOOptionBits(kIOHIDOptionsTypeNone)
         )
 
-        guard openResult == kIOReturnSuccess else {
-            throw HIDError.managerOpen(openResult)
+        guard result == kIOReturnSuccess else {
+            IOHIDManagerUnscheduleFromRunLoop(
+                hidManager,
+                runLoop,
+                runLoopMode
+            )
+
+            throw HIDError.managerOpen(result)
         }
 
         manager = hidManager
+    }
 
-        guard let deviceSet = IOHIDManagerCopyDevices(hidManager) else {
+    private func ensureManager() throws {
+        guard manager == nil else { return }
+        try createManager()
+    }
+
+    private func rebuildManager() throws {
+        guard let runLoop = mainRunLoop else {
+            throw HIDError.runLoopUnavailable
+        }
+
+        if let oldManager = manager {
+            IOHIDManagerUnscheduleFromRunLoop(
+                oldManager,
+                runLoop,
+                runLoopMode
+            )
+
+            IOHIDManagerClose(
+                oldManager,
+                IOOptionBits(kIOHIDOptionsTypeNone)
+            )
+        }
+
+        manager = nil
+        retainedDevices.removeAll()
+
+        try createManager()
+    }
+
+    // MARK: - Monitor discovery
+
+    func discoverMonitors() throws -> [MonitorDevice] {
+        try ensureManager()
+
+        guard let manager,
+              let deviceSet = IOHIDManagerCopyDevices(manager) else {
+            retainedDevices.removeAll()
             return []
         }
 
         let devices = (deviceSet as NSSet).allObjects as! [IOHIDDevice]
 
         var found: [MonitorDevice] = []
+        var currentDevices: [String: IOHIDDevice] = [:]
 
         for device in devices {
-
-            guard isMonitor(device) else {
-                continue
-            }
+            guard isMonitor(device) else { continue }
 
             let vendor = intProperty(device, kIOHIDVendorIDKey)
             let product = intProperty(device, kIOHIDProductIDKey)
@@ -68,9 +123,14 @@ final class HIDMonitorManager {
                 ? (manufacturer.isEmpty ? "USB HID Monitor" : manufacturer)
                 : productName
 
-            let key = "\(vendor):\(product):\(location):\(serial)"
+            let key = deviceKey(
+                vendor: vendor,
+                product: product,
+                location: location,
+                serial: serial
+            )
 
-            retainedDevices[key] = device
+            currentDevices[key] = device
 
             found.append(
                 MonitorDevice(
@@ -88,10 +148,64 @@ final class HIDMonitorManager {
             )
         }
 
+        retainedDevices = currentDevices
+
         return found.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name)
                 == .orderedAscending
         }
+    }
+
+    private func deviceKey(
+        vendor: Int,
+        product: Int,
+        location: Int,
+        serial: String
+    ) -> String {
+        "\(vendor):\(product):\(location):\(serial)"
+    }
+
+    private func key(for monitor: MonitorDevice) -> String {
+        deviceKey(
+            vendor: monitor.vendorID,
+            product: monitor.productID,
+            location: monitor.locationID,
+            serial: monitor.serialNumber
+        )
+    }
+
+    // MARK: - Resolve current device
+
+    private func currentDevice(
+        for monitor: MonitorDevice
+    ) -> IOHIDDevice? {
+
+        guard let manager,
+              let deviceSet = IOHIDManagerCopyDevices(manager) else {
+            return nil
+        }
+
+        let wantedKey = key(for: monitor)
+        let devices = (deviceSet as NSSet).allObjects as! [IOHIDDevice]
+
+        guard let device = devices.first(where: {
+            let vendor = intProperty($0, kIOHIDVendorIDKey)
+            let product = intProperty($0, kIOHIDProductIDKey)
+            let location = intProperty($0, kIOHIDLocationIDKey)
+            let serial = stringProperty($0, kIOHIDSerialNumberKey)
+
+            return deviceKey(
+                vendor: vendor,
+                product: product,
+                location: location,
+                serial: serial
+            ) == wantedKey
+        }) else {
+            return nil
+        }
+
+        retainedDevices[wantedKey] = device
+        return device
     }
 
     // MARK: - HID report type
@@ -106,15 +220,12 @@ final class HIDMonitorManager {
              kIOHIDElementTypeInput_Button,
              kIOHIDElementTypeInput_Axis,
              kIOHIDElementTypeInput_ScanCodes:
-
             return kIOHIDReportTypeInput
 
         case kIOHIDElementTypeOutput:
-
             return kIOHIDReportTypeOutput
 
         case kIOHIDElementTypeFeature:
-
             return kIOHIDReportTypeFeature
 
         default:
@@ -126,11 +237,12 @@ final class HIDMonitorManager {
 
     func controls(for monitor: MonitorDevice) -> [MonitorControl] {
 
-        guard let elements = IOHIDDeviceCopyMatchingElements(
-            monitor.device,
-            nil,
-            IOOptionBits(kIOHIDOptionsTypeNone)
-        ) else {
+        guard let device = currentDevice(for: monitor),
+              let elements = IOHIDDeviceCopyMatchingElements(
+                device,
+                nil,
+                IOOptionBits(kIOHIDOptionsTypeNone)
+              ) else {
             return []
         }
 
@@ -162,7 +274,6 @@ final class HIDMonitorManager {
             }
 
             let key = "\(reportType)-\(reportID)"
-
             let index = fieldCounters[key, default: 0]
             fieldCounters[key] = index + 1
 
@@ -178,10 +289,7 @@ final class HIDMonitorManager {
                 logicalMax: Int(IOHIDElementGetLogicalMax(element)),
                 fieldIndex: index,
                 usageIndex: 0,
-                value: read(
-                    element: element,
-                    from: monitor.device
-                )
+                value: read(element: element, from: device)
             )
 
             result.append(control)
@@ -189,9 +297,10 @@ final class HIDMonitorManager {
 
         return result.sorted {
 
-            if reportSortValue($0.reportType) != reportSortValue($1.reportType) {
-                return reportSortValue($0.reportType) <
-                    reportSortValue($1.reportType)
+            if reportSortValue($0.reportType)
+                != reportSortValue($1.reportType) {
+                return reportSortValue($0.reportType)
+                    < reportSortValue($1.reportType)
             }
 
             if $0.usage != $1.usage {
@@ -202,7 +311,10 @@ final class HIDMonitorManager {
         }
     }
 
-    private func reportSortValue(_ type: IOHIDReportType) -> Int {
+    private func reportSortValue(
+        _ type: IOHIDReportType
+    ) -> Int {
+
         switch type {
         case kIOHIDReportTypeInput: return 0
         case kIOHIDReportTypeOutput: return 1
@@ -211,15 +323,43 @@ final class HIDMonitorManager {
         }
     }
 
+    // MARK: - Resolve current element
+
+    private func currentElement(
+        for control: MonitorControl,
+        on device: IOHIDDevice
+    ) -> IOHIDElement? {
+
+        guard let elements = IOHIDDeviceCopyMatchingElements(
+            device,
+            nil,
+            IOOptionBits(kIOHIDOptionsTypeNone)
+        ) else {
+            return nil
+        }
+
+        for case let element as IOHIDElement in (elements as NSArray) {
+
+            guard Int(IOHIDElementGetCookie(element))
+                    == Int(IOHIDElementGetCookie(control.element)),
+                  Int(IOHIDElementGetUsage(element)) == control.usage,
+                  Int(IOHIDElementGetReportID(element)) == control.reportID,
+                  hidReportType(for: element) == control.reportType else {
+                continue
+            }
+
+            return element
+        }
+
+        return nil
+    }
+
     // MARK: - Read HID value
 
     func read(
         element: IOHIDElement,
         from device: IOHIDDevice
     ) -> Int? {
-
-        // Create a temporary value to initialize the non-optional
-        // unmanaged output pointer required by this SDK.
 
         let seed = IOHIDValueCreateWithIntegerValue(
             kCFAllocatorDefault,
@@ -240,9 +380,27 @@ final class HIDMonitorManager {
             return nil
         }
 
-        let value = valueRef.takeUnretainedValue()
+        return Int(
+            IOHIDValueGetIntegerValue(
+                valueRef.takeUnretainedValue()
+            )
+        )
+    }
 
-        return Int(IOHIDValueGetIntegerValue(value))
+    func read(
+        control: MonitorControl,
+        on monitor: MonitorDevice
+    ) -> Int? {
+
+        guard let device = currentDevice(for: monitor),
+              let element = currentElement(
+                for: control,
+                on: device
+              ) else {
+            return nil
+        }
+
+        return read(element: element, from: device)
     }
 
     // MARK: - Write HID value
@@ -259,23 +417,63 @@ final class HIDMonitorManager {
 
         guard newValue >= control.logicalMin &&
               newValue <= control.logicalMax else {
-
             throw HIDError.outOfRange(
                 min: control.logicalMin,
                 max: control.logicalMax
             )
         }
 
+        do {
+            try writeOnce(
+                newValue,
+                to: control,
+                on: monitor
+            )
+            return
+        } catch {
+            // Rebuild and retry once.
+        }
+
+        try rebuildManager()
+
+        guard currentDevice(for: monitor) != nil else {
+            throw HIDError.deviceUnavailable
+        }
+
+        try writeOnce(
+            newValue,
+            to: control,
+            on: monitor
+        )
+    }
+
+    private func writeOnce(
+        _ newValue: Int,
+        to control: MonitorControl,
+        on monitor: MonitorDevice
+    ) throws {
+
+        guard let device = currentDevice(for: monitor) else {
+            throw HIDError.deviceUnavailable
+        }
+
+        guard let element = currentElement(
+            for: control,
+            on: device
+        ) else {
+            throw HIDError.elementUnavailable
+        }
+
         let value = IOHIDValueCreateWithIntegerValue(
             kCFAllocatorDefault,
-            control.element,
+            element,
             0,
             CFIndex(newValue)
         )
 
         let result = IOHIDDeviceSetValue(
-            monitor.device,
-            control.element,
+            device,
+            element,
             value
         )
 
@@ -306,7 +504,7 @@ final class HIDMonitorManager {
             }
 
             if page == 0x80 &&
-               type == kIOHIDElementTypeCollection {
+                type == kIOHIDElementTypeCollection {
                 return true
             }
         }
@@ -351,9 +549,12 @@ final class HIDMonitorManager {
 enum HIDError: LocalizedError {
 
     case managerOpen(IOReturn)
+    case runLoopUnavailable
     case readOnly
     case outOfRange(min: Int, max: Int)
     case writeFailed(IOReturn)
+    case deviceUnavailable
+    case elementUnavailable
 
     var errorDescription: String? {
 
@@ -361,6 +562,9 @@ enum HIDError: LocalizedError {
 
         case .managerOpen(let code):
             return "Could not open HID manager: \(code)"
+
+        case .runLoopUnavailable:
+            return "Could not access the main run loop."
 
         case .readOnly:
             return "This HID control is read-only."
@@ -370,6 +574,12 @@ enum HIDError: LocalizedError {
 
         case .writeFailed(let code):
             return "Writing to monitor failed: \(code)"
+
+        case .deviceUnavailable:
+            return "The USB monitor is not currently connected."
+
+        case .elementUnavailable:
+            return "The HID control is no longer available. Refresh the monitor controls."
         }
     }
 }
